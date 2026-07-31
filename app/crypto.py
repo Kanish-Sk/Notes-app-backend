@@ -3,9 +3,10 @@ Encryption helpers for sensitive values (Cloudinary credentials, etc.)
 Replaces the encrypt/decrypt functions that were in user_database.py.
 """
 import os
+from typing import Optional
 from cryptography.fernet import Fernet
 
-_cipher: Fernet | None = None
+_cipher: Optional[Fernet] = None
 
 
 def _get_cipher() -> Fernet:

@@ -1,5 +1,6 @@
 import asyncpg
 import os
+from typing import Optional
 from dotenv import load_dotenv
 from .logger import get_logger
 
@@ -9,7 +10,7 @@ logger = get_logger(__name__)
 
 NEON_DATABASE_URL = os.getenv("NEON_DATABASE_URL")
 
-pool: asyncpg.Pool | None = None
+pool: Optional[asyncpg.Pool] = None
 
 
 async def connect_to_db():

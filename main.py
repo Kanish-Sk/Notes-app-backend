@@ -8,6 +8,7 @@ import os
 import json
 import re
 import base64
+import asyncio
 from dotenv import load_dotenv
 import httpx
 
@@ -54,6 +55,9 @@ allowed_origins = [
     "http://localhost:5173",
     "http://localhost:5174",
     "http://localhost:3000",
+    "http://localhost:8080",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:8080",
 ]
 if frontend_url:
     allowed_origins.append(frontend_url)
@@ -69,7 +73,8 @@ app.add_middleware(
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _note_from_row(row, shared_with=None, is_shared=False, shared_by=None,
-                   original_owner_id=None, original_owner_email=None) -> NoteInDB:
+                   original_owner_id=None, original_owner_email=None,
+                   include_content=True) -> NoteInDB:
     d = dict(row)
     shared_list = list(shared_with) if shared_with else list(d.pop("shared_with", []) or [])
     # pop the joined shared_with col if present
@@ -81,7 +86,7 @@ def _note_from_row(row, shared_with=None, is_shared=False, shared_by=None,
             "user_id": str(d["user_id"]) if d.get("user_id") else None,
             "folder_id": str(d["folder_id"]) if d.get("folder_id") else None,
             "title": d.get("title", "Untitled"),
-            "content": d.get("content", ""),
+            "content": d.get("content", "") if include_content else "",
             "shared_with": shared_list,
             "created_at": d.get("created_at"),
             "updated_at": d.get("updated_at"),
@@ -149,6 +154,40 @@ async def _get_folder_shared_with(pool, folder_id: str) -> List[str]:
         "SELECT shared_with_email FROM folder_shares WHERE folder_id = $1::uuid", folder_id
     )
     return [r["shared_with_email"] for r in rows]
+
+
+async def _get_notes_shared_with_bulk(pool, note_ids: List[str]) -> dict:
+    """Fetch shares for many notes in one round-trip. Returns {note_id: [emails]}."""
+    if not note_ids:
+        return {}
+    rows = await pool.fetch(
+        """
+        SELECT note_id, shared_with_email FROM note_shares
+        WHERE note_id = ANY($1::uuid[])
+        """,
+        note_ids,
+    )
+    result = {}
+    for r in rows:
+        result.setdefault(str(r["note_id"]), []).append(r["shared_with_email"])
+    return result
+
+
+async def _get_folders_shared_with_bulk(pool, folder_ids: List[str]) -> dict:
+    """Fetch shares for many folders in one round-trip. Returns {folder_id: [emails]}."""
+    if not folder_ids:
+        return {}
+    rows = await pool.fetch(
+        """
+        SELECT folder_id, shared_with_email FROM folder_shares
+        WHERE folder_id = ANY($1::uuid[])
+        """,
+        folder_ids,
+    )
+    result = {}
+    for r in rows:
+        result.setdefault(str(r["folder_id"]), []).append(r["shared_with_email"])
+    return result
 
 
 def get_decrypted_cloudinary_credentials(user_row: dict) -> dict:
@@ -625,45 +664,125 @@ async def create_folder(folder: FolderCreate, current_user: UserInDB = Depends(g
 
 
 @app.get("/api/folders", response_model=List[FolderInDB])
-async def list_folders(current_user: UserInDB = Depends(get_current_active_user)):
+async def list_folders(
+    parent_id: Optional[str] = None,
+    root_only: bool = False,
+    current_user: UserInDB = Depends(get_current_active_user),
+):
+    """List folders.
+
+    root_only=true  -> only top-level folders (no parent)
+    parent_id=<id>  -> only the direct children of that folder
+    neither         -> every folder (legacy callers rely on this)
+    """
     pool = get_pool()
-    all_folders = []
 
-    # Owned folders
-    owned_rows = await pool.fetch(
-        "SELECT * FROM folders WHERE user_id = $1::uuid ORDER BY created_at",
-        current_user.id,
-    )
-    for row in owned_rows:
-        fid = str(row["id"])
-        shared_with = await _get_folder_shared_with(pool, fid)
-        all_folders.append(_folder_from_row(row, shared_with=shared_with))
+    if parent_id:
+        # Owned query binds parent_id as $2, shared query as $3.
+        owned_q = ("SELECT * FROM folders WHERE user_id = $1::uuid"
+                   " AND parent_id = $2::uuid ORDER BY created_at")
+        owned_args = (current_user.id, parent_id)
+        shared_filter = "AND f.parent_id = $3::uuid"
+        shared_args = (current_user.email.lower(), current_user.id, parent_id)
+    elif root_only:
+        owned_q = ("SELECT * FROM folders WHERE user_id = $1::uuid"
+                   " AND parent_id IS NULL ORDER BY created_at")
+        owned_args = (current_user.id,)
+        shared_filter = "AND f.parent_id IS NULL"
+        shared_args = (current_user.email.lower(), current_user.id)
+    else:
+        owned_q = "SELECT * FROM folders WHERE user_id = $1::uuid ORDER BY created_at"
+        owned_args = (current_user.id,)
+        shared_filter = ""
+        shared_args = (current_user.email.lower(), current_user.id)
 
-    # Folders shared with this user
-    shared_rows = await pool.fetch(
-        """
-        SELECT f.*, u.email AS shared_by_email
-        FROM folders f
-        JOIN folder_shares fs ON fs.folder_id = f.id AND fs.shared_with_email = $1
-        JOIN users u ON u.id = f.user_id
-        WHERE f.user_id != $2::uuid
-        ORDER BY f.created_at
-        """,
-        current_user.email.lower(), current_user.id,
+    # Independent queries — run them concurrently to save a round-trip.
+    owned_rows, shared_rows = await asyncio.gather(
+        pool.fetch(owned_q, *owned_args),
+        pool.fetch(
+            f"""
+            SELECT f.*, u.email AS shared_by_email
+            FROM folders f
+            JOIN folder_shares fs ON fs.folder_id = f.id AND fs.shared_with_email = $1
+            JOIN users u ON u.id = f.user_id
+            WHERE f.user_id != $2::uuid {shared_filter}
+            ORDER BY f.created_at
+            """,
+            *shared_args,
+        ),
     )
-    for row in shared_rows:
-        fid = str(row["id"])
-        shared_with = await _get_folder_shared_with(pool, fid)
-        all_folders.append(_folder_from_row(
+
+    # One round-trip for every folder's shares instead of one per folder.
+    all_ids = [str(r["id"]) for r in owned_rows] + [str(r["id"]) for r in shared_rows]
+    shares_by_folder = await _get_folders_shared_with_bulk(pool, all_ids)
+
+    all_folders = [
+        _folder_from_row(row, shared_with=shares_by_folder.get(str(row["id"]), []))
+        for row in owned_rows
+    ]
+    all_folders += [
+        _folder_from_row(
             row,
-            shared_with=shared_with,
+            shared_with=shares_by_folder.get(str(row["id"]), []),
             is_shared=True,
             shared_by=row["shared_by_email"],
             original_owner_id=str(row["user_id"]),
-        ))
+        )
+        for row in shared_rows
+    ]
 
     logger.info(f"📁 {current_user.email}: {len(all_folders)} folders")
     return all_folders
+
+
+# Declared before /api/folders/{folder_id} so the literal path wins the match.
+@app.get("/api/folders/ancestors/{folder_id}", response_model=List[FolderInDB])
+async def get_folder_ancestors(
+    folder_id: str,
+    current_user: UserInDB = Depends(get_current_active_user),
+):
+    """Return folder_id and every ancestor up to the root, root-first.
+
+    Lets the sidebar reveal a note's folder without a round-trip per level.
+    """
+    pool = get_pool()
+    rows = await pool.fetch(
+        """
+        WITH RECURSIVE chain AS (
+            SELECT f.*, 0 AS depth FROM folders f WHERE f.id = $1::uuid
+            UNION ALL
+            SELECT p.*, c.depth + 1
+            FROM folders p JOIN chain c ON p.id = c.parent_id
+        )
+        SELECT * FROM chain ORDER BY depth DESC
+        """,
+        folder_id,
+    )
+    if not rows:
+        return []
+
+    # Only expose the chain if the user owns it or it was shared with them.
+    owned = all(str(r["user_id"]) == current_user.id for r in rows)
+    if not owned:
+        share = await pool.fetchrow(
+            """
+            SELECT 1 FROM folder_shares
+            WHERE shared_with_email = $1 AND folder_id = ANY($2::uuid[])
+            """,
+            current_user.email.lower(), [str(r["id"]) for r in rows],
+        )
+        if not share:
+            raise HTTPException(status_code=403, detail="You don't have access to this folder")
+
+    shares_by_folder = await _get_folders_shared_with_bulk(pool, [str(r["id"]) for r in rows])
+    return [
+        _folder_from_row(
+            row,
+            shared_with=shares_by_folder.get(str(row["id"]), []),
+            is_shared=str(row["user_id"]) != current_user.id,
+        )
+        for row in rows
+    ]
 
 
 @app.put("/api/folders/{folder_id}", response_model=FolderInDB)
@@ -946,45 +1065,88 @@ async def unshare_folder(
 # ── Notes CRUD ────────────────────────────────────────────────────────────────
 
 @app.get("/api/notes", response_model=List[NoteInDB])
-async def get_all_notes(current_user: UserInDB = Depends(get_current_active_user)):
+async def get_all_notes(
+    folder_id: Optional[str] = None,
+    current_user: UserInDB = Depends(get_current_active_user),
+):
+    """List note metadata. Bodies are omitted — fetch one via GET /api/notes/{id}.
+
+    Pass folder_id to get only that folder's direct notes; omit it for all notes.
+    """
     pool = get_pool()
-    all_notes = []
 
-    # Owned notes
-    owned_rows = await pool.fetch(
-        "SELECT * FROM notes WHERE user_id = $1::uuid ORDER BY updated_at DESC NULLS LAST",
-        current_user.id,
-    )
-    for row in owned_rows:
-        nid = str(row["id"])
-        shared_with = await _get_note_shared_with(pool, nid)
-        all_notes.append(_note_from_row(row, shared_with=shared_with))
+    # Metadata only — content is the bulk of the payload and the sidebar never shows it.
+    cols = "id, user_id, folder_id, title, created_at, updated_at"
 
-    # Notes shared with this user
-    shared_rows = await pool.fetch(
-        """
-        SELECT n.*, u.email AS shared_by_email
-        FROM notes n
-        JOIN note_shares ns ON ns.note_id = n.id AND ns.shared_with_email = $1
-        JOIN users u ON u.id = n.user_id
-        WHERE n.user_id != $2::uuid
-        ORDER BY n.updated_at DESC NULLS LAST
-        """,
-        current_user.email.lower(), current_user.id,
-    )
-    for row in shared_rows:
-        nid = str(row["id"])
-        shared_with = await _get_note_shared_with(pool, nid)
-        all_notes.append(_note_from_row(
+    n_cols = ', '.join('n.' + c for c in cols.split(', '))
+
+    # Independent queries — run them concurrently to save a round-trip.
+    if folder_id:
+        owned_rows, shared_rows = await asyncio.gather(
+            pool.fetch(
+                f"SELECT {cols} FROM notes WHERE user_id = $1::uuid AND folder_id = $2::uuid"
+                " ORDER BY updated_at DESC NULLS LAST",
+                current_user.id, folder_id,
+            ),
+            pool.fetch(
+                f"""
+                SELECT {n_cols}, u.email AS shared_by_email
+                FROM notes n
+                JOIN note_shares ns ON ns.note_id = n.id AND ns.shared_with_email = $1
+                JOIN users u ON u.id = n.user_id
+                WHERE n.user_id != $2::uuid AND n.folder_id = $3::uuid
+                ORDER BY n.updated_at DESC NULLS LAST
+                """,
+                current_user.email.lower(), current_user.id, folder_id,
+            ),
+        )
+    else:
+        owned_rows, shared_rows = await asyncio.gather(
+            pool.fetch(
+                f"SELECT {cols} FROM notes WHERE user_id = $1::uuid"
+                " ORDER BY updated_at DESC NULLS LAST",
+                current_user.id,
+            ),
+            pool.fetch(
+                f"""
+                SELECT {n_cols}, u.email AS shared_by_email
+                FROM notes n
+                JOIN note_shares ns ON ns.note_id = n.id AND ns.shared_with_email = $1
+                JOIN users u ON u.id = n.user_id
+                WHERE n.user_id != $2::uuid
+                ORDER BY n.updated_at DESC NULLS LAST
+                """,
+                current_user.email.lower(), current_user.id,
+            ),
+        )
+
+    # One round-trip for every note's shares instead of one per note.
+    all_ids = [str(r["id"]) for r in owned_rows] + [str(r["id"]) for r in shared_rows]
+    shares_by_note = await _get_notes_shared_with_bulk(pool, all_ids)
+
+    all_notes = [
+        _note_from_row(
             row,
-            shared_with=shared_with,
+            shared_with=shares_by_note.get(str(row["id"]), []),
+            include_content=False,
+        )
+        for row in owned_rows
+    ]
+    all_notes += [
+        _note_from_row(
+            row,
+            shared_with=shares_by_note.get(str(row["id"]), []),
             is_shared=True,
             shared_by=row["shared_by_email"],
             original_owner_id=str(row["user_id"]),
             original_owner_email=row["shared_by_email"],
-        ))
+            include_content=False,
+        )
+        for row in shared_rows
+    ]
 
-    logger.info(f"📝 {current_user.email}: {len(all_notes)} notes total")
+    scope = f"folder {folder_id}" if folder_id else "all"
+    logger.info(f"📝 {current_user.email}: {len(all_notes)} notes ({scope})")
     return all_notes
 
 
