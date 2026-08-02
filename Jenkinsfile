@@ -145,8 +145,9 @@ pipeline {
                     // (only set for Multibranch Pipeline / GitHub org jobs)
                     def branchName = "${env.BRANCH_NAME}"
 
-                    // Create image tag with registry host, branch name and build number
+                    // Create image tags with registry host, branch name and build number, plus a floating "latest" tag
                     def imageTag = "${DOCKER_REGISTRY}/${DOCKER_NAMESPACE}/${HARBOR_IMAGE_NAME}:${BUILD_NUMBER}-${branchName}"
+                    def latestTag = "${DOCKER_REGISTRY}/${DOCKER_NAMESPACE}/${HARBOR_IMAGE_NAME}:latest"
 
                     sh """
                         # Check if buildx is available
@@ -159,21 +160,22 @@ pipeline {
                         echo "Setting up multi-platform builder..."
                         docker buildx create --name multiarch --use --bootstrap --config /dev/null || true
 
-                        # Build multi-platform image in a single command
+                        # Build multi-platform image once, pushing both tags at the same time
                         echo "Building multi-architecture image (amd64 + arm64) for branch: ${branchName}..."
-                        echo "Image tag: ${imageTag}"
+                        echo "Image tags: ${imageTag}, ${latestTag}"
                         docker buildx build \\
                             --platform linux/amd64,linux/arm64 \\
                             --push \\
                             -t ${imageTag} \\
+                            -t ${latestTag} \\
                             -f Dockerfile .
 
-                        echo "Multi-architecture image built and pushed: ${imageTag}"
+                        echo "Multi-architecture image built and pushed: ${imageTag} and ${latestTag}"
 
                         # Remove builder instance
                         docker buildx rm multiarch || true
 
-                        echo "Multi-architecture Docker image built and pushed successfully: ${imageTag}"
+                        echo "Multi-architecture Docker image built and pushed successfully: ${imageTag}, ${latestTag}"
                     """
                 }
             }
