@@ -246,6 +246,90 @@ curl http://localhost:8000/api/stats
 - Enable 2FA on Google account first
 - Verify SMTP settings
 
+# Jenkins Pipeline for Notes App Backend
+
+This directory contains the Jenkins pipeline configuration for the Notes App Backend.
+
+## Pipeline Features
+
+- **SCM Integration**: Automatically retrieves git credentials from Jenkins SCM configuration
+- **Workspace Cleanup**: Cleans and configures workspace before each build
+- **Docker Build**: Builds Docker image with proper tagging
+- **Docker Push**: Pushes image to Harbor registry using robot account credentials
+- **Multi-stage Pipeline**: Build, Test, and Deploy stages
+
+## Configuration
+
+### Jenkins Credentials Required
+
+1. **Git Credentials** (Type: Username/Password or SSH):
+   - Configure in Jenkins: `Manage Jenkins > Credentials > Global > Git`
+   - Or per-job: Configure in job settings under "Source Code Management"
+
+2. **Harbor Robot Account** (Type: Username/Password):
+   - Create a robot account in Harbor: `https://registry.homequarters.duckdns.org/robot/add`
+   - Add to Jenkins: `Manage Jenkins > Credentials > Containers > Username/Password`
+   - ID: `harbor-robot-credentials`
+
+### Managed Config File
+
+The pipeline pulls Harbor registry settings from a Jenkins **Managed Config File** (Config File Provider plugin) instead of job parameters/environment variables:
+
+- `Manage Jenkins > Managed files > Add a new Config` (type: Custom file / Groovy Template is fine, plain key=value content)
+- File ID: `note-fusion-jenkins-env`
+- Contents:
+
+```bash
+HARBOR_URL=https://registry.homequarters.duckdns.org
+HARBOR_NAMESPACE=note-fusion
+HARBOR_IMAGE_NAME=note-fusion-backend
+```
+
+The `Load Harbor Config` stage reads this file at the start of every build and exports the values as pipeline env vars. `BUILD_NUMBER` and `BRANCH_NAME` are provided automatically by Jenkins and don't need to be set.
+
+## Pipeline Stages
+
+1. **Checkout**: Clone repository using configured git credentials
+2. **Clean Workspace**: Remove previous build artifacts and configure environment
+3. **Build**: Build Docker image from Dockerfile
+4. **Test**: Run tests (if tests directory exists)
+5. **Push**: Push Docker image to Harbor registry
+
+## Usage
+
+### In Jenkins UI:
+
+1. Create a new **Pipeline** job
+2. Set repository URL and credentials in "Source Code Management"
+3. Copy the pipeline script below to "Pipeline" > "Pipeline script"
+4. Configure environment variables for Harbor credentials
+5. Save and build
+
+### Pipeline Script Location:
+
+`/.jenkins/Jenkinsfile`
+
+## Troubleshooting
+
+### Image Push Fails
+
+- Verify Harbor robot account has push permissions for the namespace
+- Check credentials are correctly configured in Jenkins
+- Ensure network connectivity to Harbor registry
+
+### Build Fails
+
+- Check Docker is installed and running
+- Verify Dockerfile syntax
+- Check build logs for specific errors
+
+### Workspace Issues
+
+- Ensure Jenkins agent has sufficient disk space
+- Check file permissions on workspace
+
+
+
 ## 📄 License
 
 MIT License - see LICENSE file for details
