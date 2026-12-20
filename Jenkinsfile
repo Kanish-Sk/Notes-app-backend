@@ -5,9 +5,11 @@ pipeline {
     environment {
         GIT_CREDENTIAL_ID = 'git-credentials'
 
-        // Harbor is not used for now: the server cannot reach the registry, so the
-        // image is built and deployed on this same server (see 'Deploy' below).
-        // HARBOR_CREDENTIALS_ID = 'note-fusion-harbor-robot'
+        // Harbor registry running on this server. The robot account is stored in
+        // Jenkins as a "Username with password" credential with this ID.
+        HARBOR_REGISTRY       = 'registry.forgebase.duckdns.org'
+        HARBOR_PROJECT        = 'note-fusion'
+        HARBOR_CREDENTIALS_ID = 'note-fusion-harbor-robot'
 
         // The app's compose project on this server (holds docker-compose.yml and .env)
         DEPLOY_DIR = '/data/workspace/note-fusion'
@@ -15,43 +17,6 @@ pipeline {
     }
 
     stages {
-        // ── Harbor config (disabled) ──────────────────────────────────────
-//         stage('Load Harbor Config') {
-//             steps {
-//                 script {
-//                     configFileProvider([configFile(fileId: 'note-fusion-jenkins-env', targetLocation: 'harbor.env')]) {
-//                         def harborConfig = [:]
-//                         readFile('harbor.env').split('\n').each { line ->
-//                             line = line.trim()
-//                             if (line && !line.startsWith('#') && line.contains('=')) {
-//                                 def parts = line.split('=', 2)
-//                                 harborConfig[parts[0].trim()] = parts[1].trim()
-//                             }
-//                         }
-
-//                         if (!harborConfig.HARBOR_URL || !harborConfig.HARBOR_NAMESPACE || !harborConfig.HARBOR_IMAGE_NAME) {
-//                             error "harbor.env is missing HARBOR_URL / HARBOR_NAMESPACE / HARBOR_IMAGE_NAME. Check the 'note-fusion-jenkins-env' managed config file in Jenkins."
-//                         }
-
-//                         env.HARBOR_URL = harborConfig.HARBOR_URL
-//                         env.HARBOR_NAMESPACE = harborConfig.HARBOR_NAMESPACE
-//                         env.HARBOR_IMAGE_NAME = harborConfig.HARBOR_IMAGE_NAME
-
-//                         // Image tags/pushes need the bare host (no scheme); docker login still uses HARBOR_URL as-is
-//                         env.DOCKER_REGISTRY = env.HARBOR_URL.replaceFirst(/^https?:\/\//, '')
-//                         env.DOCKER_NAMESPACE = env.HARBOR_NAMESPACE
-//                         env.DOCKER_IMAGE = "${env.DOCKER_REGISTRY}/${env.HARBOR_NAMESPACE}/${env.HARBOR_IMAGE_NAME}"
-//                     }
-//                     sh 'rm -f harbor.env'
-
-//                     echo "HARBOR_URL        = ${env.HARBOR_URL}"
-//                     echo "HARBOR_NAMESPACE   = ${env.HARBOR_NAMESPACE}"
-//                     echo "HARBOR_IMAGE_NAME  = ${env.HARBOR_IMAGE_NAME}"
-//                     echo "DOCKER_REGISTRY    = ${env.DOCKER_REGISTRY}"
-//                 }
-//             }
-//         }
-
         stage('Clean Workspace') {
             steps {
                 script {
@@ -138,6 +103,32 @@ pipeline {
             }
         }
 
+        stage('Push Image') {
+            when { branch 'main' }
+            steps {
+                // Push the image just built to Harbor, as <build number> and latest.
+                // The script is single-quoted so Groovy never interpolates the secret.
+                withCredentials([usernamePassword(credentialsId: env.HARBOR_CREDENTIALS_ID,
+                                                  usernameVariable: 'HARBOR_USER',
+                                                  passwordVariable: 'HARBOR_PASS')]) {
+                    sh '''
+                        REMOTE="$HARBOR_REGISTRY/$HARBOR_PROJECT/$IMAGE_NAME"
+
+                        echo "$HARBOR_PASS" | docker login "$HARBOR_REGISTRY" -u "$HARBOR_USER" --password-stdin
+
+                        docker tag "$IMAGE_NAME:$BUILD_NUMBER" "$REMOTE:$BUILD_NUMBER"
+                        docker tag "$IMAGE_NAME:$BUILD_NUMBER" "$REMOTE:latest"
+                        docker push "$REMOTE:$BUILD_NUMBER"
+                        docker push "$REMOTE:latest"
+                        echo "Pushed $REMOTE:$BUILD_NUMBER and $REMOTE:latest"
+
+                        # Drop the registry tags locally; the plain local tags stay for Deploy and rollback.
+                        docker rmi "$REMOTE:$BUILD_NUMBER" "$REMOTE:latest" || true
+                    '''
+                }
+            }
+        }
+
         stage('Deploy') {
             when { branch 'main' }
             steps {
@@ -171,65 +162,6 @@ pipeline {
             }
         }
 
-        // ── Harbor login + build/push (disabled) ──────────────────────────
-//         stage('Harbor Login') {
-//             steps {
-//                 script {
-//                     echo "Logging in to Harbor registry: ${HARBOR_URL}"
-//                     withCredentials([usernamePassword(credentialsId: "${HARBOR_CREDENTIALS_ID}", usernameVariable: 'HARBOR_USER', passwordVariable: 'HARBOR_PASS')]) {
-//                         sh '''
-//                             echo "$HARBOR_PASS" | docker login "$HARBOR_URL" -u "$HARBOR_USER" --password-stdin
-//                         '''
-//                     }
-//                 }
-//             }
-//         }
-
-//         stage('Build Docker Image') {
-//             steps {
-//                 script {
-//                     echo "Building Docker image for multiple architectures using Buildx + QEMU..."
-
-//                     // BRANCH_NAME is automatically provided by Jenkins
-//                     // (only set for Multibranch Pipeline / GitHub org jobs)
-//                     def branchName = "${env.BRANCH_NAME}"
-
-//                     // Create image tags with registry host, branch name and build number, plus a floating "latest" tag
-//                     def imageTag = "${DOCKER_REGISTRY}/${DOCKER_NAMESPACE}/${HARBOR_IMAGE_NAME}:${BUILD_NUMBER}-${branchName}"
-//                     def latestTag = "${DOCKER_REGISTRY}/${DOCKER_NAMESPACE}/${HARBOR_IMAGE_NAME}:latest"
-
-//                     sh """
-//                         # Check if buildx is available
-//                         if ! docker buildx version > /dev/null 2>&1; then
-//                             echo "Docker Buildx not found, installing..."
-//                             docker buildx install
-//                         fi
-
-//                         # Create/build builder instance with QEMU
-//                         echo "Setting up multi-platform builder..."
-//                         docker buildx create --name multiarch --use --bootstrap --config /dev/null || true
-
-//                         # Build multi-platform image once, pushing both tags at the same time
-//                         echo "Building multi-architecture image (amd64 + arm64) for branch: ${branchName}..."
-//                         echo "Image tags: ${imageTag}, ${latestTag}"
-//                         docker buildx build \\
-//                             --platform linux/amd64,linux/arm64 \\
-//                             --push \\
-//                             -t ${imageTag} \\
-//                             -t ${latestTag} \\
-//                             -f Dockerfile .
-
-//                         echo "Multi-architecture image built and pushed: ${imageTag} and ${latestTag}"
-
-//                         # Remove builder instance
-//                         docker buildx rm multiarch || true
-
-//                         echo "Multi-architecture Docker image built and pushed successfully: ${imageTag}, ${latestTag}"
-//                     """
-//                 }
-//             }
-//         }
-
         stage('Run Tests') {
             steps {
                 script {
@@ -254,9 +186,8 @@ pipeline {
 
     post {
         always {
-            // Harbor disabled:
-            // echo "Logging out of Harbor registry: ${HARBOR_URL}"
-            // sh "docker logout ${HARBOR_URL} || true"
+            // Remove the stored registry login from this server.
+            sh 'docker logout "$HARBOR_REGISTRY" || true'
 
             echo "Post-build actions..."
             cleanWs()
