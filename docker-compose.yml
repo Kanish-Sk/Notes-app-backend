@@ -4,14 +4,17 @@ services:
     image: registry.homequarters.duckdns.org/note-fusion/note-fusion-backend:latest
     container_name: note-fusion
     restart: unless-stopped
+    # Localhost only: nginx reaches the app over oci-vm-internal-net, so the
+    # public internet must not reach port 8000 directly (no HTTPS there).
     ports:
-      - "${PORT:-8000}:8000"
+      - "127.0.0.1:${PORT:-8000}:8000"
     env_file:
       - .env
     volumes:
       - ./logs:/app/logs
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/docs"]
+      # curl is not in the image; urlopen raises on non-2xx, so this fails properly.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=4)"]
       interval: 30s
       timeout: 5s
       retries: 3

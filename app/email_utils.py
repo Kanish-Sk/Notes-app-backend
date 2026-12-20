@@ -91,8 +91,54 @@ def create_message(to_email, subject, html_content):
     raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode('utf-8')
     return {'raw': raw_message}
 
+def _smtp_configured() -> bool:
+    return bool(os.getenv("SMTP_HOST") and os.getenv("SMTP_USERNAME") and os.getenv("SMTP_PASSWORD"))
+
+
+def _send_via_smtp_blocking(to_email: str, subject: str, html_content: str) -> None:
+    """Send with plain SMTP (e.g. Gmail + App Password). Raises on failure."""
+    import smtplib
+    import ssl
+
+    host = os.environ["SMTP_HOST"]
+    port = int(os.getenv("SMTP_PORT", "587"))
+    username = os.environ["SMTP_USERNAME"]
+    password = os.environ["SMTP_PASSWORD"]
+    from_email = os.getenv("SMTP_FROM_EMAIL") or os.getenv("GMAIL_FROM_EMAIL") or username
+    from_name = os.getenv("SMTP_FROM_NAME") or os.getenv("GMAIL_FROM_NAME", "NotesApp")
+
+    message = MIMEMultipart("alternative")
+    message["To"] = to_email
+    message["From"] = f"{from_name} <{from_email}>"
+    message["Subject"] = subject
+    message.attach(MIMEText(html_content, "html"))
+
+    context = ssl.create_default_context()
+    if port == 465:  # implicit TLS
+        with smtplib.SMTP_SSL(host, port, context=context, timeout=20) as server:
+            server.login(username, password)
+            server.sendmail(from_email, [to_email], message.as_string())
+    else:  # STARTTLS (587)
+        with smtplib.SMTP(host, port, timeout=20) as server:
+            server.starttls(context=context)
+            server.login(username, password)
+            server.sendmail(from_email, [to_email], message.as_string())
+
+
 async def send_email(to_email: str, subject: str, html_content: str) -> bool:
-    """Send an email using Gmail API"""
+    """Send an email. Uses SMTP when SMTP_HOST/SMTP_USERNAME/SMTP_PASSWORD are set,
+    otherwise falls back to the Gmail API (OAuth token)."""
+    if _smtp_configured():
+        import asyncio
+        try:
+            # smtplib blocks; keep the event loop free.
+            await asyncio.to_thread(_send_via_smtp_blocking, to_email, subject, html_content)
+            logger.info(f"✅ Email sent via SMTP to {to_email}")
+            return True
+        except Exception as error:
+            logger.error(f"❌ SMTP error sending to {to_email}: {error.__class__.__name__}: {error}")
+            return False
+
     try:
         service = get_gmail_service()
         message = create_message(to_email, subject, html_content)

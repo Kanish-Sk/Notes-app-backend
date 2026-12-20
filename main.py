@@ -1,8 +1,9 @@
-from fastapi import FastAPI, HTTPException, Depends, status, BackgroundTasks
+from fastapi import FastAPI, HTTPException, Depends, status, BackgroundTasks, Request
+import time
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 import os
 import json
@@ -13,7 +14,7 @@ from dotenv import load_dotenv
 import httpx
 
 from app.models import (
-    NoteCreate, NoteUpdate, NoteInDB,
+    NoteCreate, NoteUpdate, NoteInDB, ReorderNotesRequest,
     UserCreate, UserInDB, UserLogin,
     FolderCreate, FolderUpdate, FolderInDB,
     ShareNoteRequest, LLMSettings,
@@ -31,6 +32,8 @@ from app.auth import (
     get_user_by_email, ACCESS_TOKEN_EXPIRE_MINUTES, REFRESH_TOKEN_EXPIRE_DAYS
 )
 from app.database import connect_to_db, close_db, get_pool
+from app.migrations import run_migrations
+from app import oauth as oauth_routes
 from app.crypto import encrypt_value, decrypt_value
 from app.email_utils import send_password_reset_email, send_share_notification_email
 from app.logger import setup_logging, get_logger
@@ -44,11 +47,29 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await connect_to_db()
+    await run_migrations(get_pool())
     yield
     await close_db()
 
 
 app = FastAPI(title="MindFlow AI API", version="2.0.0", lifespan=lifespan)
+app.include_router(oauth_routes.router)
+
+
+@app.middleware("http")
+async def timing_middleware(request: Request, call_next):
+    """Log every API request's duration; expose it as a Server-Timing header."""
+    start = time.perf_counter()
+    response = await call_next(request)
+    ms = (time.perf_counter() - start) * 1000
+    response.headers["Server-Timing"] = f"app;dur={ms:.1f}"
+    if request.url.path.startswith("/api/"):
+        level = logger.warning if ms > SLOW_REQUEST_MS else logger.info
+        level(f"⏱️ {request.method} {request.url.path} -> {response.status_code} in {ms:.0f} ms")
+    return response
+
+
+SLOW_REQUEST_MS = float(os.getenv("SLOW_REQUEST_MS", "1000"))
 
 frontend_url = os.getenv("FRONTEND_URL", "")
 allowed_origins = [
@@ -94,6 +115,7 @@ def _note_from_row(row, shared_with=None, is_shared=False, shared_by=None,
             "shared_by": shared_by,
             "original_owner_id": original_owner_id,
             "original_owner_email": original_owner_email,
+            "position": d.get("position"),
         }
     )
 
@@ -254,6 +276,24 @@ async def cleanup_note_images(note_content: str, user_id: str):
 @app.get("/")
 async def root():
     return {"message": "MindFlow AI API", "version": "2.0.0"}
+
+
+@app.get("/health")
+async def health():
+    """Liveness check for Docker. Does not touch the database, so a suspended
+    Neon instance can't make the container flap between healthy and unhealthy."""
+    return {"status": "ok"}
+
+
+@app.get("/health/db")
+async def health_db():
+    """Readiness check including a database round-trip (and its latency)."""
+    start = time.perf_counter()
+    try:
+        await get_pool().fetchval("SELECT 1")
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"database unavailable: {e.__class__.__name__}")
+    return {"status": "ok", "db_ms": round((time.perf_counter() - start) * 1000, 1)}
 
 
 # ── Stats ─────────────────────────────────────────────────────────────────────
@@ -675,62 +715,8 @@ async def list_folders(
     parent_id=<id>  -> only the direct children of that folder
     neither         -> every folder (legacy callers rely on this)
     """
-    pool = get_pool()
-
-    if parent_id:
-        # Owned query binds parent_id as $2, shared query as $3.
-        owned_q = ("SELECT * FROM folders WHERE user_id = $1::uuid"
-                   " AND parent_id = $2::uuid ORDER BY created_at")
-        owned_args = (current_user.id, parent_id)
-        shared_filter = "AND f.parent_id = $3::uuid"
-        shared_args = (current_user.email.lower(), current_user.id, parent_id)
-    elif root_only:
-        owned_q = ("SELECT * FROM folders WHERE user_id = $1::uuid"
-                   " AND parent_id IS NULL ORDER BY created_at")
-        owned_args = (current_user.id,)
-        shared_filter = "AND f.parent_id IS NULL"
-        shared_args = (current_user.email.lower(), current_user.id)
-    else:
-        owned_q = "SELECT * FROM folders WHERE user_id = $1::uuid ORDER BY created_at"
-        owned_args = (current_user.id,)
-        shared_filter = ""
-        shared_args = (current_user.email.lower(), current_user.id)
-
-    # Independent queries — run them concurrently to save a round-trip.
-    owned_rows, shared_rows = await asyncio.gather(
-        pool.fetch(owned_q, *owned_args),
-        pool.fetch(
-            f"""
-            SELECT f.*, u.email AS shared_by_email
-            FROM folders f
-            JOIN folder_shares fs ON fs.folder_id = f.id AND fs.shared_with_email = $1
-            JOIN users u ON u.id = f.user_id
-            WHERE f.user_id != $2::uuid {shared_filter}
-            ORDER BY f.created_at
-            """,
-            *shared_args,
-        ),
-    )
-
-    # One round-trip for every folder's shares instead of one per folder.
-    all_ids = [str(r["id"]) for r in owned_rows] + [str(r["id"]) for r in shared_rows]
-    shares_by_folder = await _get_folders_shared_with_bulk(pool, all_ids)
-
-    all_folders = [
-        _folder_from_row(row, shared_with=shares_by_folder.get(str(row["id"]), []))
-        for row in owned_rows
-    ]
-    all_folders += [
-        _folder_from_row(
-            row,
-            shared_with=shares_by_folder.get(str(row["id"]), []),
-            is_shared=True,
-            shared_by=row["shared_by_email"],
-            original_owner_id=str(row["user_id"]),
-        )
-        for row in shared_rows
-    ]
-
+    owned_rows, shared_rows = await _list_folder_rows(get_pool(), current_user, parent_id, root_only)
+    all_folders = _folders_from_rows(owned_rows, shared_rows)
     logger.info(f"📁 {current_user.email}: {len(all_folders)} folders")
     return all_folders
 
@@ -1064,90 +1050,324 @@ async def unshare_folder(
 
 # ── Notes CRUD ────────────────────────────────────────────────────────────────
 
+# ── Shared SQL fragments for list queries ─────────────────────────────────────
+# Shares are folded into the main query, so listing needs one DB round-trip, not two.
+_NOTE_LIST_COLS = "id, user_id, folder_id, title, created_at, updated_at, position"
+_NOTE_SHARES_SQL = (
+    "(SELECT COALESCE(array_agg(s.shared_with_email), '{}') FROM note_shares s"
+    " WHERE s.note_id = n.id) AS shared_with"
+)
+_FOLDER_SHARES_SQL = (
+    "(SELECT COALESCE(array_agg(s.shared_with_email), '{}') FROM folder_shares s"
+    " WHERE s.folder_id = f.id) AS shared_with"
+)
+_NOTE_ORDER_SQL = "ORDER BY n.position NULLS LAST, n.created_at"
+# Must match notes_fts_idx in migrations/001 exactly, or the index is not used.
+_NOTE_FTS_SQL = (
+    "to_tsvector('simple', coalesce(n.title, '') || ' ' || "
+    "regexp_replace(coalesce(n.content, ''), '<[^>]+>', ' ', 'g'))"
+)
+
+
+def _note_scope_sql(folder_id: Optional[str], root_only: bool, first_param: int):
+    """WHERE fragment + args for 'notes in this folder' / 'root notes' / 'all'."""
+    if folder_id:
+        return f"AND n.folder_id = ${first_param}::uuid", [folder_id]
+    if root_only:
+        return "AND n.folder_id IS NULL", []
+    return "", []
+
+
+async def _list_notes_rows(pool, user: UserInDB, folder_id: Optional[str] = None,
+                           root_only: bool = False):
+    """Owned + shared-with-me note metadata (no content), each with shared_with."""
+    owned_scope, owned_args = _note_scope_sql(folder_id, root_only, 2)
+    shared_scope, shared_args = _note_scope_sql(folder_id, root_only, 3)
+    return await asyncio.gather(
+        pool.fetch(
+            f"""
+            SELECT {', '.join('n.' + c for c in _NOTE_LIST_COLS.split(', '))}, {_NOTE_SHARES_SQL}
+            FROM notes n
+            WHERE n.user_id = $1::uuid {owned_scope}
+            {_NOTE_ORDER_SQL}
+            """,
+            user.id, *owned_args,
+        ),
+        pool.fetch(
+            f"""
+            SELECT {', '.join('n.' + c for c in _NOTE_LIST_COLS.split(', '))}, {_NOTE_SHARES_SQL},
+                   u.email AS shared_by_email
+            FROM notes n
+            JOIN note_shares ns ON ns.note_id = n.id AND ns.shared_with_email = $1
+            JOIN users u ON u.id = n.user_id
+            WHERE n.user_id != $2::uuid {shared_scope}
+            {_NOTE_ORDER_SQL}
+            """,
+            user.email.lower(), user.id, *shared_args,
+        ),
+    )
+
+
+def _notes_from_rows(owned_rows, shared_rows) -> List[NoteInDB]:
+    notes = [_note_from_row(r, include_content=False) for r in owned_rows]
+    notes += [
+        _note_from_row(
+            r,
+            is_shared=True,
+            shared_by=r["shared_by_email"],
+            original_owner_id=str(r["user_id"]),
+            original_owner_email=r["shared_by_email"],
+            include_content=False,
+        )
+        for r in shared_rows
+    ]
+    return notes
+
+
+async def _list_folder_rows(pool, user: UserInDB, parent_id: Optional[str] = None,
+                            root_only: bool = False):
+    """Owned + shared-with-me folders, each with shared_with."""
+    if parent_id:
+        owned_scope, owned_args = "AND f.parent_id = $2::uuid", [parent_id]
+        shared_scope, shared_args = "AND f.parent_id = $3::uuid", [parent_id]
+    elif root_only:
+        owned_scope = shared_scope = "AND f.parent_id IS NULL"
+        owned_args, shared_args = [], []
+    else:
+        owned_scope = shared_scope = ""
+        owned_args, shared_args = [], []
+    return await asyncio.gather(
+        pool.fetch(
+            f"""
+            SELECT f.*, {_FOLDER_SHARES_SQL}
+            FROM folders f
+            WHERE f.user_id = $1::uuid {owned_scope}
+            ORDER BY f.created_at
+            """,
+            user.id, *owned_args,
+        ),
+        pool.fetch(
+            f"""
+            SELECT f.*, {_FOLDER_SHARES_SQL}, u.email AS shared_by_email
+            FROM folders f
+            JOIN folder_shares fs ON fs.folder_id = f.id AND fs.shared_with_email = $1
+            JOIN users u ON u.id = f.user_id
+            WHERE f.user_id != $2::uuid {shared_scope}
+            ORDER BY f.created_at
+            """,
+            user.email.lower(), user.id, *shared_args,
+        ),
+    )
+
+
+def _folders_from_rows(owned_rows, shared_rows) -> List[FolderInDB]:
+    folders = [_folder_from_row(r) for r in owned_rows]
+    folders += [
+        _folder_from_row(
+            r,
+            is_shared=True,
+            shared_by=r["shared_by_email"],
+            original_owner_id=str(r["user_id"]),
+        )
+        for r in shared_rows
+    ]
+    return folders
+
+
 @app.get("/api/notes", response_model=List[NoteInDB])
 async def get_all_notes(
     folder_id: Optional[str] = None,
+    root_only: bool = False,
     current_user: UserInDB = Depends(get_current_active_user),
 ):
     """List note metadata. Bodies are omitted — fetch one via GET /api/notes/{id}.
 
-    Pass folder_id to get only that folder's direct notes; omit it for all notes.
+    folder_id=<id>  -> that folder's direct notes
+    root_only=true  -> notes not in any folder
+    neither         -> every note
+    Ordered by position (the user's manual order), then creation time.
     """
-    pool = get_pool()
-
-    # Metadata only — content is the bulk of the payload and the sidebar never shows it.
-    cols = "id, user_id, folder_id, title, created_at, updated_at"
-
-    n_cols = ', '.join('n.' + c for c in cols.split(', '))
-
-    # Independent queries — run them concurrently to save a round-trip.
-    if folder_id:
-        owned_rows, shared_rows = await asyncio.gather(
-            pool.fetch(
-                f"SELECT {cols} FROM notes WHERE user_id = $1::uuid AND folder_id = $2::uuid"
-                " ORDER BY updated_at DESC NULLS LAST",
-                current_user.id, folder_id,
-            ),
-            pool.fetch(
-                f"""
-                SELECT {n_cols}, u.email AS shared_by_email
-                FROM notes n
-                JOIN note_shares ns ON ns.note_id = n.id AND ns.shared_with_email = $1
-                JOIN users u ON u.id = n.user_id
-                WHERE n.user_id != $2::uuid AND n.folder_id = $3::uuid
-                ORDER BY n.updated_at DESC NULLS LAST
-                """,
-                current_user.email.lower(), current_user.id, folder_id,
-            ),
-        )
-    else:
-        owned_rows, shared_rows = await asyncio.gather(
-            pool.fetch(
-                f"SELECT {cols} FROM notes WHERE user_id = $1::uuid"
-                " ORDER BY updated_at DESC NULLS LAST",
-                current_user.id,
-            ),
-            pool.fetch(
-                f"""
-                SELECT {n_cols}, u.email AS shared_by_email
-                FROM notes n
-                JOIN note_shares ns ON ns.note_id = n.id AND ns.shared_with_email = $1
-                JOIN users u ON u.id = n.user_id
-                WHERE n.user_id != $2::uuid
-                ORDER BY n.updated_at DESC NULLS LAST
-                """,
-                current_user.email.lower(), current_user.id,
-            ),
-        )
-
-    # One round-trip for every note's shares instead of one per note.
-    all_ids = [str(r["id"]) for r in owned_rows] + [str(r["id"]) for r in shared_rows]
-    shares_by_note = await _get_notes_shared_with_bulk(pool, all_ids)
-
-    all_notes = [
-        _note_from_row(
-            row,
-            shared_with=shares_by_note.get(str(row["id"]), []),
-            include_content=False,
-        )
-        for row in owned_rows
-    ]
-    all_notes += [
-        _note_from_row(
-            row,
-            shared_with=shares_by_note.get(str(row["id"]), []),
-            is_shared=True,
-            shared_by=row["shared_by_email"],
-            original_owner_id=str(row["user_id"]),
-            original_owner_email=row["shared_by_email"],
-            include_content=False,
-        )
-        for row in shared_rows
-    ]
-
-    scope = f"folder {folder_id}" if folder_id else "all"
+    owned_rows, shared_rows = await _list_notes_rows(get_pool(), current_user, folder_id, root_only)
+    all_notes = _notes_from_rows(owned_rows, shared_rows)
+    scope = f"folder {folder_id}" if folder_id else ("root" if root_only else "all")
     logger.info(f"📝 {current_user.email}: {len(all_notes)} notes ({scope})")
     return all_notes
+
+
+@app.get("/api/notes/search")
+async def search_notes(
+    q: str,
+    folder_id: Optional[str] = None,
+    limit: int = 20,
+    current_user: UserInDB = Depends(get_current_active_user),
+):
+    """Full-text search over title and content of notes the user owns or that are shared with them.
+
+    Every word must match; the last word also matches as a prefix ("meet" finds "meeting").
+    Returns metadata plus a short highlighted snippet, best matches first.
+    """
+    words = re.findall(r"\w+", q, flags=re.UNICODE)
+    if not words:
+        return []
+    # Build "w1 & w2 & w3:*" safely from plain words (no user-supplied tsquery syntax).
+    tsquery = " & ".join(words[:-1] + [words[-1] + ":*"])
+    limit = max(1, min(limit, 50))
+
+    args = [current_user.id, current_user.email.lower(), tsquery, limit]
+    folder_sql = ""
+    if folder_id:
+        folder_sql = "AND n.folder_id = $5::uuid"
+        args.append(folder_id)
+
+    rows = await get_pool().fetch(
+        f"""
+        SELECT n.id, n.user_id, n.folder_id, n.title, n.created_at, n.updated_at, n.position,
+               ts_rank({_NOTE_FTS_SQL}, to_tsquery('simple', $3)) AS rank,
+               ts_headline('simple',
+                   regexp_replace(coalesce(n.content, ''), '<[^>]+>', ' ', 'g'),
+                   to_tsquery('simple', $3),
+                   'MaxFragments=2, MinWords=5, MaxWords=18, StartSel=**, StopSel=**') AS snippet,
+               (n.user_id != $1::uuid) AS is_shared
+        FROM notes n
+        WHERE (n.user_id = $1::uuid
+               OR EXISTS (SELECT 1 FROM note_shares s
+                          WHERE s.note_id = n.id AND s.shared_with_email = $2))
+          AND {_NOTE_FTS_SQL} @@ to_tsquery('simple', $3)
+          {folder_sql}
+        ORDER BY rank DESC, n.updated_at DESC
+        LIMIT $4
+        """,
+        *args,
+    )
+    return [
+        {
+            "_id": str(r["id"]),
+            "title": r["title"],
+            "folder_id": str(r["folder_id"]) if r["folder_id"] else None,
+            "is_shared": r["is_shared"],
+            "updated_at": r["updated_at"],
+            "snippet": " ".join((r["snippet"] or "").split()),
+        }
+        for r in rows
+    ]
+
+
+@app.put("/api/notes/reorder")
+async def reorder_notes(req: ReorderNotesRequest, current_user: UserInDB = Depends(get_current_active_user)):
+    """Set the manual order of the user's notes in one folder (or the root).
+
+    note_ids is the full desired order. Every id must be a note the user owns in that folder.
+    """
+    pool = get_pool()
+    if len(set(req.note_ids)) != len(req.note_ids):
+        raise HTTPException(status_code=400, detail="note_ids contains duplicates")
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                "SELECT id, user_id, folder_id FROM notes WHERE id = ANY($1::uuid[]) FOR UPDATE",
+                req.note_ids,
+            )
+            found = {str(r["id"]): r for r in rows}
+            for nid in req.note_ids:
+                r = found.get(nid)
+                if r is None:
+                    raise HTTPException(status_code=404, detail=f"Note {nid} not found")
+                if str(r["user_id"]) != current_user.id:
+                    raise HTTPException(status_code=403, detail="You can only reorder your own notes")
+                if (str(r["folder_id"]) if r["folder_id"] else None) != req.folder_id:
+                    raise HTTPException(status_code=400, detail=f"Note {nid} is not in that folder")
+            await conn.execute(
+                """
+                UPDATE notes n SET position = o.pos
+                FROM unnest($1::uuid[]) WITH ORDINALITY AS o(id, pos)
+                WHERE n.id = o.id
+                """,
+                req.note_ids,
+            )
+    logger.info(f"↕️ {current_user.email}: reordered {len(req.note_ids)} notes in {req.folder_id or 'root'}")
+    return {"message": "Notes reordered", "note_ids": req.note_ids}
+
+
+@app.get("/api/bootstrap")
+async def bootstrap(current_user: UserInDB = Depends(get_current_active_user)):
+    """Everything the home screen needs on first load, in one request:
+    root folders, root notes, and the most recently edited note (with content)
+    plus its folder chain so the sidebar can reveal it.
+    """
+    pool = get_pool()
+    email = current_user.email.lower()
+    (owned_f, shared_f), (owned_n, shared_n), last_row = await asyncio.gather(
+        _list_folder_rows(pool, current_user, root_only=True),
+        _list_notes_rows(pool, current_user, root_only=True),
+        pool.fetchrow(
+            f"""
+            SELECT n.*, {_NOTE_SHARES_SQL}, u.email AS owner_email
+            FROM notes n
+            JOIN users u ON u.id = n.user_id
+            WHERE n.user_id = $1::uuid
+               OR EXISTS (SELECT 1 FROM note_shares s WHERE s.note_id = n.id AND s.shared_with_email = $2)
+            ORDER BY n.updated_at DESC NULLS LAST
+            LIMIT 1
+            """,
+            current_user.id, email,
+        ),
+    )
+
+    last_note = None
+    ancestors: List[FolderInDB] = []
+    if last_row:
+        is_owner = str(last_row["user_id"]) == current_user.id
+        last_note = _note_from_row(
+            last_row,
+            is_shared=not is_owner,
+            shared_by=None if is_owner else last_row["owner_email"],
+            original_owner_id=None if is_owner else str(last_row["user_id"]),
+            original_owner_email=None if is_owner else last_row["owner_email"],
+        )
+        if last_row["folder_id"]:
+            chain = await pool.fetch(
+                f"""
+                WITH RECURSIVE chain AS (
+                    SELECT f.*, 0 AS depth FROM folders f WHERE f.id = $1::uuid
+                    UNION ALL
+                    SELECT p.*, c.depth + 1 FROM folders p JOIN chain c ON p.id = c.parent_id
+                )
+                SELECT c.*, (SELECT COALESCE(array_agg(s.shared_with_email), '{{}}')
+                             FROM folder_shares s WHERE s.folder_id = c.id) AS shared_with
+                FROM chain c ORDER BY depth DESC
+                """,
+                last_row["folder_id"],
+            )
+            ancestors = [
+                _folder_from_row(r, is_shared=str(r["user_id"]) != current_user.id)
+                for r in chain
+            ]
+
+    folders = _folders_from_rows(owned_f, shared_f)
+    notes = _notes_from_rows(owned_n, shared_n)
+    logger.info(f"🚀 {current_user.email}: bootstrap {len(folders)} folders, {len(notes)} root notes")
+    return {
+        "folders": folders,
+        "notes": notes,
+        "last_note": last_note,
+        "last_note_ancestors": ancestors,
+    }
+
+
+@app.get("/api/tree")
+async def get_tree(current_user: UserInDB = Depends(get_current_active_user)):
+    """Every folder and every note (metadata only) the user can see, in one call.
+    Flat lists: rebuild the tree with folder.parent_id and note.folder_id."""
+    pool = get_pool()
+    (owned_f, shared_f), (owned_n, shared_n) = await asyncio.gather(
+        _list_folder_rows(pool, current_user),
+        _list_notes_rows(pool, current_user),
+    )
+    return {
+        "folders": _folders_from_rows(owned_f, shared_f),
+        "notes": _notes_from_rows(owned_n, shared_n),
+    }
 
 
 @app.get("/api/notes/{note_id}", response_model=NoteInDB)
@@ -1187,8 +1407,10 @@ async def create_note(note: NoteCreate, current_user: UserInDB = Depends(get_cur
 
     row = await pool.fetchrow(
         """
-        INSERT INTO notes (user_id, folder_id, title, content, created_at, updated_at)
-        VALUES ($1::uuid, $2::uuid, $3, $4, NOW(), NOW())
+        INSERT INTO notes (user_id, folder_id, title, content, created_at, updated_at, position)
+        VALUES ($1::uuid, $2::uuid, $3, $4, NOW(), NOW(),
+                (SELECT COALESCE(MAX(position), 0) + 1 FROM notes
+                 WHERE user_id = $1::uuid AND folder_id IS NOT DISTINCT FROM $2::uuid))
         RETURNING *
         """,
         current_user.id, note.folder_id, note.title, note.content,
@@ -1212,6 +1434,18 @@ async def create_note(note: NoteCreate, current_user: UserInDB = Depends(get_cur
     return _note_from_row(row, shared_with=inherited_shares)
 
 
+_BLANK_MEDIA = re.compile(r"<(img|table|hr|iframe|video)\b", re.IGNORECASE)
+_HTML_TAG = re.compile(r"<[^>]+>")
+
+
+def _is_blank_html(html: str) -> bool:
+    """True when editor HTML has no visible text or media, e.g. '', '<p></p>', '<p><br></p>'."""
+    if _BLANK_MEDIA.search(html):
+        return False
+    text = _HTML_TAG.sub("", html).replace("&nbsp;", " ").replace("\u200b", "")
+    return not text.strip()
+
+
 @app.put("/api/notes/{note_id}", response_model=NoteInDB)
 async def update_note(note_id: str, note_update: NoteUpdate, current_user: UserInDB = Depends(get_current_active_user)):
     pool = get_pool()
@@ -1231,16 +1465,36 @@ async def update_note(note_id: str, note_update: NoteUpdate, current_user: UserI
         params.append(note_update.title)
         idx += 1
     if note_update.content is not None:
+        if (
+            not note_update.allow_empty
+            and _is_blank_html(note_update.content)
+            and not _is_blank_html(existing["content"] or "")
+        ):
+            logger.warning(
+                f"🛡️ Blocked blank overwrite of note {note_id} by {current_user.email}"
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Refusing to replace note content with empty content. "
+                       "Send allow_empty=true to clear a note on purpose.",
+            )
         update_parts.append(f"content = ${idx}")
         params.append(note_update.content)
         idx += 1
     if "folder_id" in (note_update.model_fields_set or {}):
         update_parts.append(f"folder_id = ${idx}::uuid")
         params.append(note_update.folder_id)
+        current_folder = str(existing["folder_id"]) if existing["folder_id"] else None
+        if note_update.folder_id != current_folder:
+            # Moved to another folder: put it at the end of that folder's order.
+            update_parts.append(
+                f"position = (SELECT COALESCE(MAX(n2.position), 0) + 1 FROM notes n2"
+                f" WHERE n2.user_id = notes.user_id AND n2.folder_id IS NOT DISTINCT FROM ${idx}::uuid)"
+            )
         idx += 1
 
     update_parts.append(f"updated_at = ${idx}")
-    params.append(datetime.utcnow())
+    params.append(datetime.now(timezone.utc))
     idx += 1
 
     params.append(note_id)
@@ -1446,7 +1700,7 @@ async def update_chat(chat_id: str, chat_update: ChatUpdate, current_user: UserI
         idx += 1
 
     update_parts.append(f"updated_at = ${idx}")
-    params.append(datetime.utcnow())
+    params.append(datetime.now(timezone.utc))
     idx += 1
 
     params.extend([chat_id, current_user.id])

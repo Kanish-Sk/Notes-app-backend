@@ -22,6 +22,14 @@ class NoteUpdate(BaseModel):
     title: Optional[str] = None
     content: Optional[str] = None
     folder_id: Optional[str] = None
+    # Must be true to replace non-empty content with empty content. Guards against
+    # clients that save a not-yet-loaded (blank) editor over a real note.
+    allow_empty: bool = False
+
+
+class ReorderNotesRequest(BaseModel):
+    folder_id: Optional[str] = None   # None = root level
+    note_ids: List[str] = Field(..., min_length=1)
 
 
 class NoteInDB(NoteBase):
@@ -37,6 +45,8 @@ class NoteInDB(NoteBase):
     shared_by_name: Optional[str] = None
     shared_at: Optional[datetime] = None
     share_history: List[dict] = []
+    # Sort order within its folder (lower first). None for notes created before ordering existed.
+    position: Optional[float] = None
 
     class Config:
         populate_by_name = True
