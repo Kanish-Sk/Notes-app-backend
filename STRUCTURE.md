@@ -15,7 +15,6 @@ backend/
 │   └── user_database.py   # User-specific database handling
 │
 ├── scripts/               # Utility & maintenance scripts
-│   ├── generate_gmail_token.py  # Gmail OAuth token generation
 │   ├── migrate_folder_shares.py # Database migration scripts
 │   ├── fix_*.py                 # Fix scripts
 │   ├── patch_*.py               # Patch scripts
@@ -62,7 +61,6 @@ python tests/test_folder_share.py
 
 ### Scripts:
 ```bash
-python scripts/generate_gmail_token.py
 python scripts/migrate_folder_shares.py
 ```
 

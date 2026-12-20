@@ -1,95 +1,15 @@
+"""Outgoing email over SMTP (e.g. Gmail with an App Password)."""
+import asyncio
 import os
-import base64
+import smtplib
+import ssl
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
-from google_auth_oauthlib.flow import InstalledAppFlow
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
 from .logger import get_logger
 
 # Setup logger
 logger = get_logger(__name__)
 
-# If modifying these scopes, delete the file token.json.
-SCOPES = ['https://www.googleapis.com/auth/gmail.send']
-
-def get_gmail_service():
-    """Get Gmail API service - Render-compatible with env variables"""
-    import json
-    creds = None
-    
-    # For Render: Use /tmp for writable storage since secret files are read-only
-    token_file = '/tmp/token.json'
-    credentials_file = os.getenv('GMAIL_CREDENTIALS_FILE', 'credentials.json')
-    
-    # Check if token.json content is in environment variable (for Render)
-    token_json_content = os.getenv('GMAIL_TOKEN_JSON')
-    if token_json_content:
-        # Write token content to /tmp/token.json
-        try:
-            token_data = json.loads(token_json_content)
-            with open(token_file, 'w') as f:
-                json.dump(token_data, f)
-            logger.info("✅ Token loaded from GMAIL_TOKEN_JSON environment variable")
-        except json.JSONDecodeError as e:
-            logger.warning(f"⚠️  Failed to parse GMAIL_TOKEN_JSON: {e}")
-    
-    # Check if credentials.json content is in environment variable (for Render)
-    credentials_json_content = os.getenv('GMAIL_CREDENTIALS_JSON')
-    if credentials_json_content:
-        # Write credentials to /tmp/credentials.json
-        try:
-            creds_data = json.loads(credentials_json_content)
-            credentials_file = '/tmp/credentials.json'
-            with open(credentials_file, 'w') as f:
-                json.dump(creds_data, f)
-            logger.info("✅ Credentials loaded from GMAIL_CREDENTIALS_JSON environment variable")
-        except json.JSONDecodeError as e:
-            logger.warning(f"⚠️  Failed to parse GMAIL_CREDENTIALS_JSON: {e}")
-    
-    # The file token.json stores the user's access and refresh tokens
-    if os.path.exists(token_file):
-        creds = Credentials.from_authorized_user_file(token_file, SCOPES)
-    
-    # If there are no (valid) credentials available, refresh or fail gracefully
-    if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-                # Save refreshed token back to /tmp
-                with open(token_file, 'w') as token:
-                    token.write(creds.to_json())
-                logger.info("✅ Token refreshed successfully")
-            except Exception as e:
-                logger.warning(f"⚠️  Failed to refresh token: {e}")
-                raise
-        else:
-            raise FileNotFoundError(
-                "Gmail token is invalid or missing. Please set GMAIL_TOKEN_JSON environment variable "
-                "with the content of your token.json file."
-            )
-    
-    return build('gmail', 'v1', credentials=creds)
-
-def create_message(to_email, subject, html_content):
-    """Create a message for an email"""
-    from_email = os.getenv('GMAIL_FROM_EMAIL', 'noreply@example.com')
-    from_name = os.getenv('GMAIL_FROM_NAME', 'NotesApp')
-    
-    message = MIMEMultipart('alternative')
-    message['to'] = to_email
-    message['from'] = f"{from_name} <{from_email}>"
-    message['subject'] = subject
-    
-    # Add HTML part
-    html_part = MIMEText(html_content, 'html')
-    message.attach(html_part)
-    
-    # Encode the message
-    raw_message = base64.urlsafe_b64encode(message.as_bytes()).decode('utf-8')
-    return {'raw': raw_message}
 
 def _smtp_configured() -> bool:
     return bool(os.getenv("SMTP_HOST") and os.getenv("SMTP_USERNAME") and os.getenv("SMTP_PASSWORD"))
@@ -97,15 +17,13 @@ def _smtp_configured() -> bool:
 
 def _send_via_smtp_blocking(to_email: str, subject: str, html_content: str) -> None:
     """Send with plain SMTP (e.g. Gmail + App Password). Raises on failure."""
-    import smtplib
-    import ssl
 
     host = os.environ["SMTP_HOST"]
     port = int(os.getenv("SMTP_PORT", "587"))
     username = os.environ["SMTP_USERNAME"]
     password = os.environ["SMTP_PASSWORD"]
-    from_email = os.getenv("SMTP_FROM_EMAIL") or os.getenv("GMAIL_FROM_EMAIL") or username
-    from_name = os.getenv("SMTP_FROM_NAME") or os.getenv("GMAIL_FROM_NAME", "NotesApp")
+    from_email = os.getenv("SMTP_FROM_EMAIL") or username
+    from_name = os.getenv("SMTP_FROM_NAME", "Note Fusion")
 
     message = MIMEMultipart("alternative")
     message["To"] = to_email
@@ -126,36 +44,17 @@ def _send_via_smtp_blocking(to_email: str, subject: str, html_content: str) -> N
 
 
 async def send_email(to_email: str, subject: str, html_content: str) -> bool:
-    """Send an email. Uses SMTP when SMTP_HOST/SMTP_USERNAME/SMTP_PASSWORD are set,
-    otherwise falls back to the Gmail API (OAuth token)."""
-    if _smtp_configured():
-        import asyncio
-        try:
-            # smtplib blocks; keep the event loop free.
-            await asyncio.to_thread(_send_via_smtp_blocking, to_email, subject, html_content)
-            logger.info(f"✅ Email sent via SMTP to {to_email}")
-            return True
-        except Exception as error:
-            logger.error(f"❌ SMTP error sending to {to_email}: {error.__class__.__name__}: {error}")
-            return False
-
+    """Send an email over SMTP. Needs SMTP_HOST, SMTP_USERNAME and SMTP_PASSWORD."""
+    if not _smtp_configured():
+        logger.error("❌ Email not sent: SMTP_HOST, SMTP_USERNAME and SMTP_PASSWORD must be set")
+        return False
     try:
-        service = get_gmail_service()
-        message = create_message(to_email, subject, html_content)
-        
-        # Send the message
-        service.users().messages().send(userId='me', body=message).execute()
-        logger.info(f"✅ Email sent successfully to {to_email}")
+        # smtplib blocks; keep the event loop free.
+        await asyncio.to_thread(_send_via_smtp_blocking, to_email, subject, html_content)
+        logger.info(f"✅ Email sent via SMTP to {to_email}")
         return True
-        
-    except HttpError as error:
-        logger.error(f"❌ Gmail API error: {error}")
-        return False
-    except FileNotFoundError as error:
-        logger.error(f"❌ {error}")
-        return False
     except Exception as error:
-        logger.error(f"❌ Error sending email: {error}")
+        logger.error(f"❌ SMTP error sending to {to_email}: {error.__class__.__name__}: {error}")
         return False
 
 async def send_password_reset_email(email: str, code: str) -> bool:
