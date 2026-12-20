@@ -1,7 +1,8 @@
 services:
   note-fusion:
-    platform: linux/arm64
-    image: registry.homequarters.duckdns.org/note-fusion/note-fusion-backend:latest
+    # Built on this server by the Jenkins job (docker build -t note-fusion-backend:latest).
+    image: note-fusion-backend:latest
+    pull_policy: never
     container_name: note-fusion
     restart: unless-stopped
     # Localhost only: nginx reaches the app over oci-vm-internal-net, so the
